@@ -1,0 +1,7 @@
+streamlit
+pandas
+python-dateutil
+bcrypt
+reportlab
+sqlalchemy
+# für PostgreSQL zusätzlich: psycopg2-binary
