@@ -1,0 +1,16 @@
+# Farbschema der Kabeltrommel-Verwaltung (Farben aus der H.-Gautzsch-Homepage)
+# Datei muss im Ordner ".streamlit" neben app.py liegen: .streamlit\config.toml
+# Nach Änderungen die App neu starten.
+[theme]
+base = "light"
+primaryColor = "#B70E0C"            # Rot (Akzentlinien der Homepage) - Buttons, Auswahl
+backgroundColor = "#EDEDED"         # Hellgrauer Seitenhintergrund
+secondaryBackgroundColor = "#FFFFFF" # Weiße Flächen (Eingabefelder, Karten)
+textColor = "#1D1D1B"               # Fast-Schwarz wie die Kopfleiste
+font = "sans serif"
+
+# Seitenleiste dunkel wie die Kopfleiste der Homepage (ab Streamlit 1.46, sonst ignoriert)
+[theme.sidebar]
+backgroundColor = "#1D1D1B"
+secondaryBackgroundColor = "#2B2B29"
+textColor = "#FFFFFF"
