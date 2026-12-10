@@ -6,3 +6,4 @@ reportlab
 sqlalchemy
 # für PostgreSQL zusätzlich: psycopg2-binary
 openpyxl
+tzdata
