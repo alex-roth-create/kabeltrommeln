@@ -59,6 +59,7 @@ bewegungen = Table("trommelbewegungen", md,
     Column("verrechnungsnummer", String(50)),
     Column("gutschriftsdatum", Date),
     Column("gutschriftsnummer", String(50)),
+    Column("stornogrund", Text),
     Column("erstellt_am", DateTime, nullable=False, default=datetime.now),
     ForeignKeyConstraint(["firma", "kundennummer"], ["kunden.firma", "kunden.kundennummer"]),
     # Regel 2: DB-seitig nur EIN offener Vorgang je Trommel
@@ -75,6 +76,15 @@ versandprotokoll = Table("versandprotokoll", md,
     Column("art", String(20)),  # manuell / automatisch
     Column("gesendet_von", String(255)),
     ForeignKeyConstraint(["firma", "kundennummer"], ["kunden.firma", "kunden.kundennummer"]))
+
+# Änderungsprotokoll: wer hat wann was gemacht
+protokoll = Table("protokoll", md,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("zeit", DateTime, nullable=False),
+    Column("benutzer", String(255)), Column("aktion", String(60), nullable=False),
+    Column("firma", String(2)), Column("kundennummer", String(30)), Column("trommelnummer", String(50)),
+    Column("bewegung_id", Integer), Column("details", Text),
+    Index("ix_protokoll_bewegung", "bewegung_id"))
 
 # Dokumenteinstellungen je Firma (PDF-Mahnlisten): Fußzeile, Infotext, Logo
 dokumente = Table("firmen_dokumente", md,
@@ -93,7 +103,7 @@ def init_db():
     have_d = {c["name"] for c in inspect(engine).get_columns("firmen_dokumente")}
     with engine.begin() as c:
         for name, typ in (("verrechnungsdatum", "DATE"), ("verrechnungsnummer", "VARCHAR(50)"),
-                          ("gutschriftsdatum", "DATE"), ("gutschriftsnummer", "VARCHAR(50)")):
+                          ("gutschriftsdatum", "DATE"), ("gutschriftsnummer", "VARCHAR(50)"), ("stornogrund", "TEXT")):
             if name not in have:
                 c.execute(text(f"ALTER TABLE trommelbewegungen ADD COLUMN {name} {typ}"))
         for name, typ in (("bezeichnung", "VARCHAR(100)"), ("mietdauer_monate", "INTEGER"),
@@ -178,7 +188,8 @@ PERM = {
     "trommel_import": {"Admin", "Verwaltung"},
     "verrechnung": {"Admin", "Verwaltung"}, "gutschrift": {"Admin", "Verwaltung"},
     "kunden": {"Admin", "Verwaltung", "Vertrieb"}, "kunden_import": {"Admin", "Verwaltung", "Vertrieb"},
-    "lesen": {"Admin", "Verwaltung", "Vertrieb"}, "benutzer": {"Admin"}, "dokumente": {"Admin"},
+    "lesen": {"Admin", "Verwaltung", "Vertrieb"}, "benutzer": {"Admin"}, "dokumente": {"Admin"}, "protokoll": {"Admin"},
+    "korrektur": {"Admin", "Verwaltung"},
 }
 class Forbidden(Exception): ...
 
@@ -280,6 +291,19 @@ def xlsx_button(df, name, key):
         file_name=f"{name}_{date.today():%Y-%m-%d}.xlsx", key=key,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
+def jetzt():
+    """Aktuelle Zeit in Wiener Ortszeit (ohne Zeitzone gespeichert)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Europe/Vienna")).replace(tzinfo=None)
+    except Exception:
+        return datetime.now()
+
+def logw(c, aktion, details="", firma=None, knr=None, trommel=None, bid=None):
+    """Eintrag ins Änderungsprotokoll – innerhalb derselben Transaktion wie die Änderung selbst."""
+    c.execute(insert(protokoll).values(zeit=jetzt(), benutzer=st.session_state.get("mail"), aktion=aktion,
+              firma=firma, kundennummer=knr, trommelnummer=trommel, bewegung_id=bid, details=details))
+
 def kunde_get(firma, knr):
     with engine.connect() as c:
         return c.execute(select(kunden).where(kunden.c.firma == firma, kunden.c.kundennummer == knr)).first()
@@ -316,11 +340,13 @@ def ausgang_buchen(firma, knr, auftrag, trommel, datum, info):
         err = check_ausgang(c, firma, knr, auftrag, trommel, datum)
         if err: return err
         try:
-            c.execute(insert(bewegungen).values(firma=firma, kundennummer=knr, auftragsnummer=auftrag,
+            res = c.execute(insert(bewegungen).values(firma=firma, kundennummer=knr, auftragsnummer=auftrag,
                 trommelnummer=trommel, auftragsdatum=datum, mietzeit_bis=mietzeit_bis(datum, monate),
                 infotext=(info or "").strip(), status="Offen"))
         except IntegrityError:
             return [f"Trommel {trommel} hat bereits einen offenen Vorgang."]
+        logw(c, "Ausgang gebucht", f"Auftrag {auftrag}; Auftragsdatum {fmt(datum)}; Mietzeit bis {fmt(mietzeit_bis(datum, monate))}",
+             firma, knr, trommel, res.inserted_primary_key[0])
     return []
 
 def eingang_buchen(bew_id, eingang):
@@ -333,6 +359,8 @@ def eingang_buchen(bew_id, eingang):
         if eingang < r.auftragsdatum: return "Das Eingangsdatum darf nicht vor dem Auftragsdatum liegen.", None
         neu = "Gutschrift offen" if r.status == "Verrechnet" else "Eingegangen"
         c.execute(update(bewegungen).where(bewegungen.c.id == bew_id).values(eingangsdatum=eingang, status=neu))
+        logw(c, "Eingang gebucht", f"{r.status} → {neu}; Eingangsdatum {fmt(eingang)}", r.firma, r.kundennummer,
+             r.trommelnummer, bew_id)
     return None, neu
 
 def verrechnung_speichern(changes):
@@ -341,6 +369,8 @@ def verrechnung_speichern(changes):
     n = 0
     with engine.begin() as c:
         for art, bid, dat, nr in changes:
+            info = c.execute(select(bewegungen.c.firma, bewegungen.c.kundennummer, bewegungen.c.trommelnummer)
+                             .where(bewegungen.c.id == bid)).first()
             if art == "set":
                 res = c.execute(update(bewegungen).where(bewegungen.c.id == bid,
                     bewegungen.c.status.in_(["Offen", "Verrechnet"])).values(
@@ -348,6 +378,9 @@ def verrechnung_speichern(changes):
             else:
                 res = c.execute(update(bewegungen).where(bewegungen.c.id == bid, bewegungen.c.status == "Verrechnet")
                     .values(status="Offen", verrechnungsdatum=None, verrechnungsnummer=None))
+            if res.rowcount and info:
+                if art == "set": logw(c, "Verrechnet", f"Verrechnungsnr. {nr}; Datum {fmt(dat)}", *info, bid)
+                else: logw(c, "Verrechnung zurückgenommen", "", *info, bid)
             n += res.rowcount
     return n
 
@@ -357,8 +390,11 @@ def gutschrift_speichern(changes):
     n = 0
     with engine.begin() as c:
         for bid, dat, nr in changes:
+            info = c.execute(select(bewegungen.c.firma, bewegungen.c.kundennummer, bewegungen.c.trommelnummer)
+                             .where(bewegungen.c.id == bid)).first()
             res = c.execute(update(bewegungen).where(bewegungen.c.id == bid, bewegungen.c.status == "Gutschrift offen")
                 .values(status="Gutschrift erstellt", gutschriftsdatum=dat, gutschriftsnummer=nr))
+            if res.rowcount and info: logw(c, "Gutschrift erstellt", f"Gutschriftsnr. {nr}; Datum {fmt(dat)}", *info, bid)
             n += res.rowcount
     return n
 
@@ -380,8 +416,13 @@ def kunde_speichern(firma, knr, name, ansp, mail, versand, update_existing=True)
         if ex:
             if ru.rolle == "Vertrieb": return None, "Vertrieb darf bestehende Kunden nicht ändern."
             if not update_existing: return "übersprungen", None
-            c.execute(update(kunden).where(kunden.c.id == ex.id).values(**vals)); return "aktualisiert", None
-        c.execute(insert(kunden).values(firma=firma, kundennummer=knr, **vals)); return "neu", None
+            c.execute(update(kunden).where(kunden.c.id == ex.id).values(**vals))
+            logw(c, "Kunde geändert", f"{name}; Ansprechpartner {vals['ansprechpartner'] or '–'}; E-Mail {mail or '–'}; "
+                 f"Versand {'ja' if versand else 'nein'}", firma, knr)
+            return "aktualisiert", None
+        c.execute(insert(kunden).values(firma=firma, kundennummer=knr, **vals))
+        logw(c, "Kunde angelegt", f"{name}; Ansprechpartner {vals['ansprechpartner'] or '–'}; E-Mail {mail or '–'}", firma, knr)
+        return "neu", None
 
 def dok_einstellungen():
     """{firma: {fusszeile, infotext, logo(bytes|None), logo_name, bezeichnung, mietdauer, verrechnung_nach}}"""
@@ -391,6 +432,87 @@ def dok_einstellungen():
                           logo=bytes(r.logo) if r.logo else None, logo_name=r.logo_name,
                           bezeichnung=r.bezeichnung or "", mietdauer=r.mietdauer_monate,
                           verrechnung_nach=r.verrechnung_nach_monate) for r in rows}
+
+def _bew(c, bid):
+    return c.execute(select(bewegungen).where(bewegungen.c.id == bid)).first()
+
+def _aktiv_vorhanden(c, trommel, ausser_id):
+    return c.execute(select(bewegungen.c.id).where(bewegungen.c.trommelnummer == trommel, bewegungen.c.id != ausser_id,
+                     bewegungen.c.status.in_(["Offen", "Verrechnet"]))).first()
+
+def storno_ausgang(bid, grund):
+    """Falsch gebuchten, noch offenen Ausgang stornieren (nichts wird gelöscht). Rückgabe: Fehlertext oder None."""
+    require("korrektur")
+    grund = (grund or "").strip()
+    if not grund: return "Bitte einen Grund angeben."
+    with engine.begin() as c:
+        r = _bew(c, bid)
+        if not r: return "Buchung nicht gefunden."
+        if r.status != "Offen":
+            return {"Verrechnet": "Die Trommel ist verrechnet – zuerst unter „Offene Trommeln“ die Verrechnung zurücknehmen.",
+                    "Storniert": "Diese Buchung ist bereits storniert."}.get(
+                    r.status, "Nur offene Ausgänge können storniert werden. Bei zurückgegebenen Trommeln zuerst den Eingang rückgängig machen.")
+        c.execute(update(bewegungen).where(bewegungen.c.id == bid).values(status="Storniert", stornogrund=grund))
+        logw(c, "Ausgang storniert", f"Auftrag {r.auftragsnummer}; Grund: {grund}", r.firma, r.kundennummer, r.trommelnummer, bid)
+    return None
+
+def eingang_rueckgaengig(bid, grund):
+    """Falsch gebuchten Eingang zurücknehmen: Eingegangen -> Offen, Gutschrift offen -> Verrechnet."""
+    require("korrektur")
+    grund = (grund or "").strip()
+    if not grund: return "Bitte einen Grund angeben."
+    with engine.begin() as c:
+        r = _bew(c, bid)
+        if not r: return "Buchung nicht gefunden."
+        neu = {"Eingegangen": "Offen", "Gutschrift offen": "Verrechnet"}.get(r.status)
+        if not neu:
+            return ("Die Gutschrift wurde bereits erstellt – das kann hier nicht zurückgenommen werden." if r.status == "Gutschrift erstellt"
+                    else "Nur Trommeln im Status „Eingegangen“ oder „Gutschrift offen“ können zurückgenommen werden.")
+        if _aktiv_vorhanden(c, r.trommelnummer, bid):
+            return f"Die Trommel {r.trommelnummer} ist inzwischen wieder ausgegeben – Rückgängig nicht möglich."
+        try:
+            c.execute(update(bewegungen).where(bewegungen.c.id == bid).values(status=neu, eingangsdatum=None))
+        except IntegrityError:
+            return f"Die Trommel {r.trommelnummer} ist inzwischen wieder ausgegeben – Rückgängig nicht möglich."
+        logw(c, "Eingang rückgängig", f"{r.status} → {neu}; Eingang war {fmt(r.eingangsdatum)}; Grund: {grund}",
+             r.firma, r.kundennummer, r.trommelnummer, bid)
+    return None
+
+def korrigieren(bid, knr, auftrag, trommel, datum, info, eingang, grund):
+    """Daten einer Buchung korrigieren. Rückgabe: Fehlertext oder None."""
+    require("korrektur")
+    knr, auftrag, trommel, info = norm_knr(knr), (auftrag or "").strip(), (trommel or "").strip(), (info or "").strip()
+    if not knr or not auftrag or not trommel or datum is None:
+        return "Kundennummer, Auftragsnummer, Trommelnummer und Auftragsdatum dürfen nicht leer sein."
+    with engine.connect() as c0:
+        firma = c0.execute(select(bewegungen.c.firma).where(bewegungen.c.id == bid)).scalar()
+    monate = mietdauer(firma) if firma else 6
+    with engine.begin() as c:
+        r = _bew(c, bid)
+        if not r: return "Buchung nicht gefunden."
+        if r.status == "Storniert": return "Stornierte Buchungen können nicht korrigiert werden."
+        if not c.execute(select(kunden.c.id).where(kunden.c.firma == r.firma, kunden.c.kundennummer == knr)).first():
+            return f"Kunde {r.firma}/{knr} existiert nicht in der Kundendatenbank."
+        ein_neu = eingang if (r.eingangsdatum is not None and eingang is not None) else r.eingangsdatum
+        if ein_neu is not None and ein_neu < datum: return "Das Eingangsdatum darf nicht vor dem Auftragsdatum liegen."
+        if trommel != r.trommelnummer and r.status in ("Offen", "Verrechnet") and _aktiv_vorhanden(c, trommel, bid):
+            return f"Die Trommel {trommel} hat bereits einen offenen Vorgang."
+        vals = dict(kundennummer=knr, auftragsnummer=auftrag, trommelnummer=trommel, auftragsdatum=datum, infotext=info,
+                    eingangsdatum=ein_neu)
+        if datum != r.auftragsdatum: vals["mietzeit_bis"] = mietzeit_bis(datum, monate)
+        namen = {"kundennummer": "Kundennummer", "auftragsnummer": "Auftragsnummer", "trommelnummer": "Trommelnummer",
+                 "auftragsdatum": "Auftragsdatum", "mietzeit_bis": "Mietzeit bis", "infotext": "Infotext", "eingangsdatum": "Eingangsdatum"}
+        def t(v): return fmt(v) if isinstance(v, date) else (str(v) if v not in (None, "") else "–")
+        diffs = [f"{namen[k]}: {t(getattr(r, k))} → {t(v)}" for k, v in vals.items()
+                 if (getattr(r, k) or None) != (v or None)]
+        if not diffs: return "Es wurde nichts geändert."
+        try:
+            c.execute(update(bewegungen).where(bewegungen.c.id == bid).values(**vals))
+        except IntegrityError:
+            return f"Die Trommel {trommel} hat bereits einen offenen Vorgang."
+        logw(c, "Buchung korrigiert", "; ".join(diffs) + (f"; Grund: {grund.strip()}" if (grund or "").strip() else ""),
+             r.firma, knr, trommel, bid)
+    return None
 
 def _monate_ok(*vals):
     return all(isinstance(v, int) and 1 <= v <= 36 for v in vals)
@@ -405,6 +527,7 @@ def firma_anlegen(firma, bezeichnung, mietdauer_m, verr_nach):
     with engine.begin() as c:
         c.execute(insert(dokumente).values(firma=firma, bezeichnung=(bezeichnung or "").strip()[:100],
                   mietdauer_monate=mietdauer_m, verrechnung_nach_monate=verr_nach))
+        logw(c, "Firma angelegt", f"Bezeichnung {(bezeichnung or '').strip() or '–'}; Mietdauer {mietdauer_m}; Verrechnung nach {verr_nach} Monaten", firma)
     return None
 
 def dok_speichern(firma, fuss, info, logo, logo_name, logo_entfernen, bezeichnung="", mietdauer_m=6, verr_nach=6):
@@ -426,6 +549,9 @@ def dok_speichern(firma, fuss, info, logo, logo_name, logo_entfernen, bezeichnun
             c.execute(update(dokumente).where(dokumente.c.firma == firma).values(**vals))
         else:
             c.execute(insert(dokumente).values(firma=firma, **vals))
+        logw(c, "Firmeneinstellungen geändert", f"Mietdauer {mietdauer_m}; Verrechnung nach {verr_nach} Monaten; Bezeichnung "
+             f"{vals['bezeichnung'] or '–'}" + ("; Logo geändert" if logo is not None else "")
+             + ("; Logo entfernt" if logo_entfernen else ""), firma)
     return None
 
 # ------------------------------------------------------------------ CSV
@@ -487,6 +613,7 @@ def current_user():
         u = c.execute(select(benutzer).where(benutzer.c.id == uid)).first()
     if not u or not u.aktiv:
         st.session_state.clear(); return None
+    st.session_state.mail = u.email
     return u
 
 # ------------------------------------------------------------------ Seiten
@@ -531,7 +658,7 @@ def show_df(df, search_key, export_name=None):
         "auftragsnummer": "Auftragsnummer", "trommelnummer": "Trommelnummer", "auftragsdatum": "Auftragsdatum",
         "mietzeit_bis": "Mietzeit bis", "infotext": "Infotext", "eingangsdatum": "Eingangsdatum", "status": "Status",
         "verrechnungsdatum": "Verrechnungsdatum", "verrechnungsnummer": "Verrechnungsnummer",
-        "gutschriftsdatum": "Gutschriftsdatum", "gutschriftsnummer": "Gutschriftsnummer"})
+        "gutschriftsdatum": "Gutschriftsdatum", "gutschriftsnummer": "Gutschriftsnummer", "stornogrund": "Stornogrund"})
     disp = out.copy()
     for c in ("Auftragsdatum", "Mietzeit bis", "Eingangsdatum", "Verrechnungsdatum", "Gutschriftsdatum"):
         if c in disp: disp[c] = disp[c].map(fmt)
@@ -542,8 +669,10 @@ def show_df(df, search_key, export_name=None):
 
 BASE = """SELECT b.firma,b.kundennummer,k.kundenname,b.auftragsnummer,b.trommelnummer,b.auftragsdatum,
  b.mietzeit_bis,b.infotext,b.eingangsdatum,b.status,b.verrechnungsdatum,b.verrechnungsnummer,
- b.gutschriftsdatum,b.gutschriftsnummer FROM trommelbewegungen b
+ b.gutschriftsdatum,b.gutschriftsnummer,b.stornogrund FROM trommelbewegungen b
  LEFT JOIN kunden k ON k.firma=b.firma AND k.kundennummer=b.kundennummer"""
+
+BASE_ID = BASE.replace("SELECT b.firma,", "SELECT b.id,b.firma,", 1)
 
 def page_offen(u):
     st.header("Offene Trommeln")
@@ -557,7 +686,7 @@ def page_offen(u):
     if fsel != "Alle": df = df[df.firma == fsel]
     sicht = st.radio("Anzeigen", ["Alle", "Offen", "Offen (Mietzeit überschritten)", "Verrechnet"], horizontal=True)
     if sicht != "Alle": df = df[df["status"] == sicht]
-    df = df.drop(columns=["eingangsdatum", "gutschriftsdatum", "gutschriftsnummer"])
+    df = df.drop(columns=["eingangsdatum", "gutschriftsdatum", "gutschriftsnummer", "stornogrund"])
     show_df(df, "s_offen", "Offene_Trommeln")
     if u.rolle in PERM["verrechnung"]:
         v = nur_erlaubt(q("""SELECT b.id,b.firma,b.kundennummer,k.kundenname,b.trommelnummer,b.verrechnungsnummer
@@ -582,7 +711,7 @@ def page_historie(u):
     c1, c2 = st.columns([1, 3])
     with c1: fsel = firma_auswahl(sorted(df.firma.unique()), "hist_f")
     if fsel != "Alle": df = df[df.firma == fsel]
-    alle = ["Eingegangen", "Gutschrift erstellt", "Gutschrift offen", "Verrechnet", "Offen"]
+    alle = ["Eingegangen", "Gutschrift erstellt", "Gutschrift offen", "Verrechnet", "Offen", "Storniert"]
     with c2: sel = st.multiselect("Status", alle, default=["Eingegangen", "Gutschrift erstellt"])
     show_df(df[df["status"].isin(sel)], "s_hist", "Historie")
 
@@ -1169,6 +1298,211 @@ def page_dokumente(u):
     if pv and pv[0] == f:
         st.download_button("⬇ Vorschau-PDF herunterladen", pv[1], file_name=f"Vorschau_{f}.pdf", mime="application/pdf")
 
+def page_start(u):
+    st.header("Startseite")
+    df = nur_erlaubt(q(BASE), u).copy()
+    if df.empty: st.info("Noch keine Buchungen vorhanden."); return
+    heute = date.today()
+    c1, _ = st.columns([1, 3])
+    with c1: fsel = firma_auswahl(sorted(df.firma.unique()), "start_f")
+    if fsel != "Alle": df = df[df.firma == fsel].copy()
+    for c in ("auftragsdatum", "mietzeit_bis", "eingangsdatum"): df[c] = pd.to_datetime(df[c]).dt.date
+    aktiv = df[df.status.isin(["Offen", "Verrechnet"])].copy()
+    ueber = aktiv[(aktiv.status == "Offen") & pd.Series([m < heute for m in aktiv.mietzeit_bis], index=aktiv.index, dtype=bool)]
+    zv = zu_verrechnen(u)
+    if fsel != "Alle": zv = zv[zv.firma == fsel]
+    monat = date(heute.year, heute.month, 1)
+    n_aus = int(sum(1 for d, s_ in zip(df.auftragsdatum, df.status) if s_ != "Storniert" and d >= monat))
+    n_ein = int(sum(1 for d in df.eingangsdatum if pd.notna(d) and d >= monat))
+    a = st.columns(4)
+    a[0].metric("Trommeln beim Kunden", len(aktiv)); a[1].metric("Mietzeit überschritten", len(ueber))
+    a[2].metric("Zu verrechnen", len(zv)); a[3].metric("Verrechnet (noch beim Kunden)", int((aktiv.status == "Verrechnet").sum()))
+    b = st.columns(4)
+    b[0].metric("Gutschriften offen", int((df.status == "Gutschrift offen").sum()))
+    b[1].metric("Ausgänge diesen Monat", n_aus); b[2].metric("Eingänge diesen Monat", n_ein)
+    farben = ["#B70E0C", "#B9B9B9"]
+    g1, g2 = st.columns(2)
+    with g1:
+        st.subheader("Ausgänge und Eingänge pro Monat")
+        lab = [str(pd.Period(heute, "M") - i) for i in range(11, -1, -1)]
+        ma = pd.Series([f"{d:%Y-%m}" for d, s_ in zip(df.auftragsdatum, df.status) if s_ != "Storniert"], dtype=str).value_counts()
+        me = pd.Series([f"{d:%Y-%m}" for d in df.eingangsdatum if pd.notna(d)], dtype=str).value_counts()
+        st.bar_chart(pd.DataFrame({"Ausgänge": [int(ma.get(x, 0)) for x in lab], "Eingänge": [int(me.get(x, 0)) for x in lab]},
+                                  index=lab), color=farben)
+    with g2:
+        st.subheader("Top 10 Kunden – Trommeln beim Kunden")
+        if aktiv.empty: st.caption("Keine Trommeln beim Kunden.")
+        else:
+            t = aktiv.groupby(["firma", "kundennummer", "kundenname", "status"]).size().unstack(fill_value=0)
+            t = t.reindex(columns=["Offen", "Verrechnet"], fill_value=0)
+            t = t.assign(g=t.sum(axis=1)).sort_values("g", ascending=False).head(10).drop(columns="g").reset_index()
+            t["Kunde"] = [f"{r.firma}/{r.kundennummer} {sx(r.kundenname)[:18]}" for r in t.itertuples()]
+            st.bar_chart(t.set_index("Kunde")[["Offen", "Verrechnet"]], color=farben)
+    st.subheader("Am längsten überfällig (Top 10)")
+    if ueber.empty: st.caption("Keine überfälligen Trommeln.")
+    else:
+        top = ueber.sort_values("mietzeit_bis").head(10)
+        st.dataframe(pd.DataFrame({"Firma": top.firma, "Kunde": [f"{r.kundennummer} {sx(r.kundenname)}" for r in top.itertuples()],
+            "Trommelnummer": top.trommelnummer, "Auftragsnummer": top.auftragsnummer,
+            "Mietzeit bis": [fmt(m) for m in top.mietzeit_bis], "Tage überfällig": [(heute - m).days for m in top.mietzeit_bis]}),
+            hide_index=True)
+
+def kunden_auswahl(u, key):
+    """Firma-Dropdown + Kundensuche (Nummer oder Name) mit Vorschlägen zum Anklicken. Rückgabe (firma, knr) oder None."""
+    kd = nur_erlaubt(q("SELECT firma,kundennummer,kundenname FROM kunden ORDER BY firma,kundennummer"), u)
+    if kd.empty: st.info("Keine Kunden vorhanden."); return None
+    c1, c2 = st.columns(2)
+    with c1: fsel = firma_auswahl(sorted(kd.firma.unique()), key + "_f")
+    if fsel != "Alle": kd = kd[kd.firma == fsel]
+    gueltig = {(r.firma, r.kundennummer): (r.firma, r.kundennummer, sx(r.kundenname)) for r in kd.itertuples()}
+    def waehlen(fk, nk, lbl):
+        st.session_state[key + "_sel"] = (fk, nk); st.session_state[key + "_q"] = lbl
+    with c2: qtxt = st.text_input("Kunde (Kundennummer oder Name eingeben)", key=key + "_q").strip()
+    sel = st.session_state.get(key + "_sel")
+    if sel not in gueltig: sel = None
+    if not qtxt: st.info("Kundennummer oder Name eingeben, dann den passenden Vorschlag anklicken."); return None
+    if sel and qtxt == f"{sel[1]} – {gueltig[sel][2]}": return sel
+    toks = qtxt.lower().split()
+    treffer = [k for k in gueltig.values() if all(t in f"{k[1]} {k[2]}".lower() for t in toks)]
+    if not treffer: st.warning("Kein Kunde gefunden."); return None
+    st.caption(f"{len(treffer)} Vorschläge – zum Auswählen anklicken" + (" (die ersten 10)" if len(treffer) > 10 else ""))
+    for k in sorted(treffer, key=lambda k: (k[1], k[0]))[:10]:
+        st.button(f"{k[1]} – {k[2]}   ·   Firma {k[0]}", key=f"{key}_sug_{k[0]}_{k[1]}",
+                  on_click=waehlen, args=(k[0], k[1], f"{k[1]} – {k[2]}"))
+    return None
+
+def page_kundenansicht(u):
+    st.header("Kundenansicht")
+    sel = kunden_auswahl(u, "kv")
+    if not sel: return
+    f, n = sel
+    kd = kunde_get(f, n)
+    df = q(BASE + " WHERE b.firma=:f AND b.kundennummer=:k ORDER BY b.auftragsdatum DESC, b.trommelnummer", f=f, k=n)
+    heute = date.today()
+    st.markdown(f"### {kd.kundenname}  \n**Firma {f} · Kundennummer {n}**  \n"
+                f"Ansprechpartner: {sx(kd.ansprechpartner) or '–'}  \nE-Mail: {sx(kd.email) or '–'} · "
+                f"Versand aktiv: {'Ja' if kd.versand_aktiv else 'Nein'}")
+    mz = pd.to_datetime(df.mietzeit_bis).dt.date if not df.empty else pd.Series([], dtype=object)
+    offen = df.status == "Offen"
+    ueber = int(sum(1 for s_, m in zip(df.status, mz) if s_ == "Offen" and m < heute))
+    a = st.columns(5)
+    a[0].metric("Beim Kunden", int(df.status.isin(["Offen", "Verrechnet"]).sum())); a[1].metric("Mietzeit überschritten", ueber)
+    a[2].metric("Verrechnet", int((df.status == "Verrechnet").sum())); a[3].metric("Gutschrift offen", int((df.status == "Gutschrift offen").sum()))
+    a[4].metric("Buchungen gesamt", int((df.status != "Storniert").sum()))
+    if df.empty: st.info("Für diesen Kunden gibt es noch keine Trommelbuchungen."); return
+    akt = df[df.status.isin(["Offen", "Verrechnet"])]
+    if not akt.empty:
+        rows = [(r.trommelnummer, r.auftragsnummer, to_date(pd.to_datetime(r.auftragsdatum)), to_date(pd.to_datetime(r.mietzeit_bis)),
+                 sx(r.infotext), "Verrechnet" if r.status == "Verrechnet" else
+                 ("Mietzeit überschritten" if pd.to_datetime(r.mietzeit_bis).date() < heute else "Offen"))
+                for r in akt.sort_values("mietzeit_bis").itertuples()]
+        st.download_button("⬇ Mahnliste als PDF", mahn_pdf([(f, f"{kd.kundenname} ({f}/{n})", sx(kd.ansprechpartner), rows)],
+            dok_einstellungen()), file_name=f"Mahnliste_{f}_{re.sub(r'[^A-Za-z0-9._-]', '_', n)}_{heute:%Y-%m-%d}.pdf",
+            mime="application/pdf", key="kv_pdf")
+    alle = ["Offen", "Verrechnet", "Gutschrift offen", "Eingegangen", "Gutschrift erstellt", "Storniert"]
+    sicht = st.multiselect("Status anzeigen", alle, default=["Offen", "Verrechnet", "Gutschrift offen"], key="kv_status")
+    df = df[df.status.isin(sicht)].copy()
+    df["status"] = ["Offen (Mietzeit überschritten)" if (s_ == "Offen" and pd.to_datetime(m).date() < heute) else s_
+                    for s_, m in zip(df.status, df.mietzeit_bis)]
+    show_df(df, "s_kv", f"Kunde_{f}_{n}")
+
+def page_korrektur(u):
+    st.header("Korrektur / Storno")
+    if u.rolle not in PERM["korrektur"]: st.warning("Keine Berechtigung."); return
+    st.caption("Falsch gebuchte Vorgänge korrigieren, stornieren oder einen Eingang rückgängig machen. "
+               "Es wird nichts gelöscht – jede Änderung steht mit Benutzer und Grund im Änderungsprotokoll.")
+    c1, _ = st.columns([1, 3])
+    with c1: qtxt = st.text_input("Trommelnummer oder Auftragsnummer", key="kor_q").strip()
+    if not qtxt: st.info("Trommelnummer oder Auftragsnummer (auch nur ein Teil davon) eingeben."); return
+    df = nur_erlaubt(q(BASE_ID + " WHERE LOWER(b.trommelnummer) LIKE :p OR LOWER(b.auftragsnummer) LIKE :p "
+                       "ORDER BY b.id DESC LIMIT 30", p=f"%{qtxt.lower()}%"), u)
+    if df.empty: st.warning("Keine Buchung gefunden."); return
+    labels = {f"#{r.id} · {r.trommelnummer} · {r.firma}/{r.kundennummer} {sx(r.kundenname)} · Auftrag {r.auftragsnummer} · "
+              f"{fmt(pd.to_datetime(r.auftragsdatum).date())} · {r.status}": r for r in df.itertuples()}
+    sel = st.selectbox("Buchung wählen", list(labels), key="kor_sel")
+    r = labels[sel]; bid = int(r.id)
+    dat = lambda x: fmt(pd.to_datetime(x).date()) if pd.notna(x) else ""
+    st.table(pd.DataFrame({"Feld": ["Status", "Firma", "Kunde", "Auftragsnummer", "Trommelnummer", "Auftragsdatum", "Mietzeit bis",
+        "Eingangsdatum", "Verrechnungsnr.", "Verrechnungsdatum", "Gutschriftsnr.", "Infotext", "Stornogrund"],
+        "Wert": [r.status, r.firma, f"{r.kundennummer} {sx(r.kundenname)}", r.auftragsnummer, r.trommelnummer, dat(r.auftragsdatum),
+                 dat(r.mietzeit_bis), dat(r.eingangsdatum), sx(r.verrechnungsnummer), dat(r.verrechnungsdatum),
+                 sx(r.gutschriftsnummer), sx(r.infotext), sx(r.stornogrund)]}).set_index("Feld"))
+    k = f"{bid}_{st.session_state.get('kor_k', 0)}"
+    def fertig(text_):
+        st.session_state.kor_k = st.session_state.get("kor_k", 0) + 1; st.session_state.flash = text_; st.rerun()
+    t1, t2, t3 = st.tabs(["✏️ Korrigieren", "🚫 Ausgang stornieren", "↩ Eingang rückgängig"])
+    with t1:
+        if r.status == "Storniert": st.info("Stornierte Buchungen können nicht korrigiert werden.")
+        else:
+            a1, a2 = st.columns(2)
+            knr = a1.text_input("Kundennummer", value=r.kundennummer, key="kk_" + k)
+            auf = a1.text_input("Auftragsnummer", value=r.auftragsnummer, key="ka_" + k)
+            tro = a1.text_input("Trommelnummer", value=r.trommelnummer, key="kt_" + k)
+            adat = a2.date_input("Auftragsdatum", value=pd.to_datetime(r.auftragsdatum).date(), format="DD.MM.YYYY", key="kd_" + k)
+            ein = a2.date_input("Eingangsdatum", value=pd.to_datetime(r.eingangsdatum).date(), format="DD.MM.YYYY",
+                                key="ke_" + k) if pd.notna(r.eingangsdatum) else None
+            inf = a2.text_area("Infotext", value=sx(r.infotext), height=80, key="ki_" + k)
+            gr = st.text_input("Grund / Bemerkung (optional)", key="kg_" + k)
+            st.caption("Ändert sich das Auftragsdatum, wird „Mietzeit bis“ nach der Mietdauer der Firma neu berechnet.")
+            if st.button("Korrektur speichern", type="primary", key="kb_" + k):
+                try: err = korrigieren(bid, knr, auf, tro, adat, inf, ein, gr)
+                except Forbidden as e: err = str(e)
+                if err: st.error(err)
+                else: fertig("Buchung korrigiert.")
+    with t2:
+        if r.status != "Offen":
+            st.info({"Verrechnet": "Die Trommel ist verrechnet – zuerst unter „Offene Trommeln“ die Verrechnung zurücknehmen.",
+                     "Storniert": "Diese Buchung ist bereits storniert."}.get(r.status,
+                     "Nur offene Ausgänge können storniert werden. Bei zurückgegebenen Trommeln zuerst den Eingang rückgängig machen."))
+        else:
+            st.write("Der Ausgang wird als **Storniert** markiert (bleibt in der Historie sichtbar). Die Trommel ist danach wieder frei.")
+            gr = st.text_input("Grund (Pflicht)", key="sg_" + k)
+            if st.button("Ausgang stornieren", type="primary", key="sb_" + k):
+                try: err = storno_ausgang(bid, gr)
+                except Forbidden as e: err = str(e)
+                if err: st.error(err)
+                else: fertig("Ausgang storniert.")
+    with t3:
+        if r.status not in ("Eingegangen", "Gutschrift offen"):
+            st.info("Nur Trommeln im Status „Eingegangen“ oder „Gutschrift offen“ können zurückgenommen werden.")
+        else:
+            ziel = "Offen" if r.status == "Eingegangen" else "Verrechnet"
+            st.write(f"Der Eingang wird zurückgenommen, die Trommel steht danach wieder als **{ziel}** beim Kunden.")
+            gr = st.text_input("Grund (Pflicht)", key="eg_" + k)
+            if st.button("Eingang rückgängig machen", type="primary", key="eb_" + k):
+                try: err = eingang_rueckgaengig(bid, gr)
+                except Forbidden as e: err = str(e)
+                if err: st.error(err)
+                else: fertig("Eingang zurückgenommen.")
+    v = q("SELECT zeit,benutzer,aktion,details FROM protokoll WHERE bewegung_id=:i ORDER BY id DESC", i=bid)
+    if not v.empty:
+        st.subheader("Verlauf dieser Buchung")
+        v["zeit"] = pd.to_datetime(v.zeit).dt.strftime("%d.%m.%Y %H:%M")
+        st.dataframe(v.rename(columns={"zeit": "Zeit", "benutzer": "Benutzer", "aktion": "Aktion", "details": "Details"}), hide_index=True)
+
+def page_protokoll(u):
+    st.header("Änderungsprotokoll")
+    try: require("protokoll")
+    except Forbidden as e: st.error(str(e)); return
+    df = q("SELECT zeit,benutzer,aktion,firma,kundennummer,trommelnummer,details FROM protokoll ORDER BY id DESC LIMIT 5000")
+    if df.empty: st.info("Noch keine Einträge."); return
+    df["zeit"] = pd.to_datetime(df.zeit)
+    c1, c2, c3 = st.columns(3)
+    von = c1.date_input("Von", value=date.today() - timedelta(days=30), format="DD.MM.YYYY")
+    bis = c2.date_input("Bis", value=date.today(), format="DD.MM.YYYY")
+    ben = c3.multiselect("Benutzer", sorted(df.benutzer.dropna().unique()))
+    akt = st.multiselect("Aktion", sorted(df.aktion.unique()))
+    s_ = st.text_input("🔍 Suche (Trommel, Kunde, Text)").strip().lower()
+    d = df[(df.zeit.dt.date >= von) & (df.zeit.dt.date <= bis)]
+    if ben: d = d[d.benutzer.isin(ben)]
+    if akt: d = d[d.aktion.isin(akt)]
+    if s_: d = d[d.astype(str).apply(lambda c: c.str.lower().str.contains(s_, regex=False)).any(axis=1)]
+    out = pd.DataFrame({"Zeit": d.zeit.dt.strftime("%d.%m.%Y %H:%M:%S"), "Benutzer": d.benutzer, "Aktion": d.aktion, "Firma": d.firma,
+                        "Kundennummer": d.kundennummer, "Trommelnummer": d.trommelnummer, "Details": d.details})
+    st.caption(f"{len(out)} Einträge (es werden maximal die letzten 5000 geladen)")
+    st.dataframe(out, hide_index=True)
+    xlsx_button(out, "Aenderungsprotokoll", "x_prot")
+
 def page_benutzer(u):
     st.header("Benutzerverwaltung")
     try: require("benutzer")
@@ -1194,6 +1528,7 @@ def page_benutzer(u):
                 try:
                     with engine.begin() as c:
                         c.execute(insert(benutzer).values(email=e, passwort_hash=hash_pw(p), rolle=r, aktiv=True, firmen=firmen_wert(r, fsel)))
+                        logw(c, "Benutzer angelegt", f"{e}; Rolle {r}; Firmen {firmen_wert(r, fsel)}")
                     st.success("Benutzer angelegt.")
                 except IntegrityError: st.error("Diese E-Mail existiert bereits.")
     st.subheader("Benutzer ändern")
@@ -1214,7 +1549,9 @@ def page_benutzer(u):
         else:
             vals = dict(rolle=rol, aktiv=akt, firmen=firmen_wert(rol, fsel2))
             if npw: vals["passwort_hash"] = hash_pw(npw)
-            with engine.begin() as c: c.execute(update(benutzer).where(benutzer.c.id == uid).values(**vals))
+            with engine.begin() as c:
+                c.execute(update(benutzer).where(benutzer.c.id == uid).values(**vals))
+                logw(c, "Benutzer geändert", f"{sel}; Rolle {rol}; aktiv {akt}; Firmen {vals['firmen']}" + ("; Passwort geändert" if npw else ""))
             st.session_state.flash = "Benutzer aktualisiert."; st.rerun()
 
 # ------------------------------------------------------------------ Main
@@ -1223,13 +1560,16 @@ def main():
     init_db()
     u = current_user()
     if not u: login_page(); return
-    pages = {"Trommelausgang": page_ausgang, "Trommeleingang": page_eingang,
-             "Offene Trommeln": page_offen, "Mahnliste": page_mahnliste, "Verrechnung": page_verrechnung,
-             "Gutschrift erstellen": page_gutschrift, "Statistik": page_statistik,
+    pages = {"Startseite": page_start, "Trommelausgang": page_ausgang, "Trommeleingang": page_eingang,
+             "Offene Trommeln": page_offen, "Kundenansicht": page_kundenansicht, "Mahnliste": page_mahnliste,
+             "Verrechnung": page_verrechnung, "Gutschrift erstellen": page_gutschrift, "Statistik": page_statistik,
              "Kunden": page_kunden, "CSV-Import": page_import, "Historie": page_historie}
+    if u.rolle in PERM["korrektur"]: pages["Korrektur / Storno"] = page_korrektur
     if u.rolle == "Vertrieb":
         for x in ("Trommelausgang", "Trommeleingang"): pages.pop(x)
-    if u.rolle == "Admin": pages["Benutzerverwaltung"] = page_benutzer; pages["Dokumenten-Management"] = page_dokumente
+    if u.rolle == "Admin":
+        pages["Änderungsprotokoll"] = page_protokoll; pages["Benutzerverwaltung"] = page_benutzer
+        pages["Dokumenten-Management"] = page_dokumente
     with st.sidebar:
         st.markdown(f"**Angemeldet:** {u.email}  \n**Rolle:** {u.rolle}"
                     + (f"  \n**Firmen:** {'Alle' if erlaubte_firmen(u) is None else (', '.join(erlaubte_firmen(u)) or 'keine')}"
