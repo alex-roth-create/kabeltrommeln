@@ -808,13 +808,12 @@ def zeitspanne(mietende, eingang):
         a, b = pd.to_datetime(mietende).date(), pd.to_datetime(eingang).date()
     except Exception:
         return ""
-    if a == b: return "am Mietzeitende"
     von, bis = (b, a) if b < a else (a, b)
     rd = relativedelta(bis, von)
     teile = []
     if rd.years * 12 + rd.months: teile.append(f"{rd.years * 12 + rd.months} Monat" + ("e" if rd.years * 12 + rd.months != 1 else ""))
     if rd.days: teile.append(f"{rd.days} Tag" + ("e" if rd.days != 1 else ""))
-    return ", ".join(teile) + (" vor Mietzeitende" if b < a else " nach Mietzeitende")
+    return ", ".join(teile) or "0 Tage"
 
 def page_gutschrift(u):
     st.header("Gutschrift erstellen")
