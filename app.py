@@ -187,7 +187,7 @@ PERM = {
     "ausgang": {"Admin", "Verwaltung"}, "eingang": {"Admin", "Verwaltung"},
     "trommel_import": {"Admin", "Verwaltung"},
     "verrechnung": {"Admin", "Verwaltung"}, "gutschrift": {"Admin", "Verwaltung"},
-    "kunden": {"Admin", "Verwaltung", "Vertrieb"}, "kunden_import": {"Admin", "Verwaltung", "Vertrieb"},
+    "kunden": {"Admin", "Verwaltung", "Vertrieb"}, "kunden_import": {"Admin", "Verwaltung"},
     "lesen": {"Admin", "Verwaltung", "Vertrieb"}, "benutzer": {"Admin"}, "dokumente": {"Admin"}, "protokoll": {"Admin"},
     "korrektur": {"Admin", "Verwaltung"},
 }
@@ -1601,7 +1601,7 @@ def main():
              "Kunden": page_kunden, "CSV-Import": page_import, "Historie": page_historie}
     if u.rolle in PERM["korrektur"]: pages["Korrektur / Storno"] = page_korrektur
     if u.rolle == "Vertrieb":
-        for x in ("Trommelausgang", "Trommeleingang"): pages.pop(x)
+        for x in ("Trommelausgang", "Trommeleingang", "CSV-Import"): pages.pop(x)
     if u.rolle == "Admin":
         pages["Änderungsprotokoll"] = page_protokoll; pages["Benutzerverwaltung"] = page_benutzer
         pages["Dokumenten-Management"] = page_dokumente
