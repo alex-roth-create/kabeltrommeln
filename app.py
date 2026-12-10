@@ -634,7 +634,8 @@ def page_ausgang(u):
     f, n = norm_firma(firma), norm_knr(knr)
     if len(f) == 2 and n:
         kd = kunde_get(f, n)
-        st.success(f"Kunde: {kd.kundenname}") if kd else st.error(f"Kunde {f}/{n} nicht vorhanden.")
+        if kd: st.success(f"Kunde: {kd.kundenname}")
+        else: st.error(f"Kunde {f}/{n} nicht vorhanden.")
     if st.button("Trommelausgang speichern", type="primary"):
         try:
             err = ausgang_buchen(firma, knr, auftrag, trommel, datum, info)
