@@ -801,6 +801,20 @@ def page_verrechnung(u):
         except Forbidden as e: st.error(str(e)); return
         st.session_state.flash = f"{n} Trommel(n) aktualisiert."; st.rerun()
 
+def zeitspanne(mietende, eingang):
+    """Text: Abstand zwischen Mietzeitende und Eingangsdatum in Monaten und Tagen."""
+    try:
+        a, b = pd.to_datetime(mietende).date(), pd.to_datetime(eingang).date()
+    except Exception:
+        return ""
+    if a == b: return "am Mietzeitende"
+    von, bis = (b, a) if b < a else (a, b)
+    rd = relativedelta(bis, von)
+    teile = []
+    if rd.years * 12 + rd.months: teile.append(f"{rd.years * 12 + rd.months} Monat" + ("e" if rd.years * 12 + rd.months != 1 else ""))
+    if rd.days: teile.append(f"{rd.days} Tag" + ("e" if rd.days != 1 else ""))
+    return ", ".join(teile) + (" vor Mietzeitende" if b < a else " nach Mietzeitende")
+
 def page_gutschrift(u):
     st.header("Gutschrift erstellen")
     kann = u.rolle in PERM["gutschrift"]
@@ -825,6 +839,7 @@ def page_gutschrift(u):
     if df.empty: st.success("Keine offenen Gutschriften."); return
     orig = _basis_editor(df, {
         "Eingangsdatum": pd.to_datetime(df.eingangsdatum).dt.date,
+        "Mietzeitende → Eingang": [zeitspanne(m, e) for m, e in zip(df.mietzeit_bis, df.eingangsdatum)],
         "Verrechnungsnr.": df.verrechnungsnummer.fillna("").tolist(),
         "Verrechnungsdatum": pd.to_datetime(df.verrechnungsdatum).dt.date,
         "Gutschrift erstellt": [False] * len(df), "Gutschriftsdatum": [date.today()] * len(df),
@@ -832,7 +847,7 @@ def page_gutschrift(u):
     st.caption(f"{len(df)} offene Gutschriften")
     xlsx_button(orig.drop(columns=["id", "Gutschrift erstellt", "Gutschriftsdatum", "Gutschriftsnummer"]), "Gutschriften_offen", "x_gut")
     fixed = ["Firma", "Kundennr.", "Kunde", "Auftragsnr.", "Trommelnr.", "Auftragsdatum", "Mietzeit bis",
-             "Eingangsdatum", "Verrechnungsnr.", "Verrechnungsdatum"]
+             "Eingangsdatum", "Mietzeitende → Eingang", "Verrechnungsnr.", "Verrechnungsdatum"]
     edited = st.data_editor(orig, hide_index=True, num_rows="fixed",
         disabled=fixed + (["id"] if kann else list(orig.columns)),
         column_config={"id": None,
@@ -1555,12 +1570,31 @@ def page_benutzer(u):
             st.session_state.flash = "Benutzer aktualisiert."; st.rerun()
 
 # ------------------------------------------------------------------ Main
+LOGO_B64 = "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"
+
+def design_css():
+    """Klickbares Logo (Seitenleiste) und drehendes Logo statt des Lade-Männchens."""
+    img = f"url(data:image/jpeg;base64,{LOGO_B64})"
+    st.markdown(f"""<style>
+    .st-key-logo_home button {{ background: {img} center / contain no-repeat; width: 76px; height: 76px; min-height: 76px;
+        padding: 0; border: none; border-radius: 6px; color: transparent !important; box-shadow: none; }}
+    .st-key-logo_home button:hover, .st-key-logo_home button:focus {{ border: none; color: transparent !important;
+        background: {img} center / contain no-repeat; opacity: .85; }}
+    .st-key-logo_home button p {{ color: transparent !important; }}
+    [data-testid="stStatusWidget"] {{ position: relative; min-width: 34px; min-height: 34px; }}
+    [data-testid="stStatusWidget"] > * {{ display: none !important; }}
+    [data-testid="stStatusWidget"]::before {{ content: ""; display: block; width: 30px; height: 30px; border-radius: 4px;
+        background: {img} center / contain no-repeat; animation: hg-spin 1s linear infinite; }}
+    @keyframes hg-spin {{ from {{ transform: rotate(0deg); }} to {{ transform: rotate(360deg); }} }}
+    </style>""", unsafe_allow_html=True)
+
 def main():
     st.set_page_config(page_title="Kabeltrommeln", page_icon="🔌", layout="wide")
     init_db()
+    design_css()
     u = current_user()
     if not u: login_page(); return
-    pages = {"Startseite": page_start, "Trommelausgang": page_ausgang, "Trommeleingang": page_eingang,
+    pages = {"Trommelausgang": page_ausgang, "Trommeleingang": page_eingang,
              "Offene Trommeln": page_offen, "Kundenansicht": page_kundenansicht, "Mahnliste": page_mahnliste,
              "Verrechnung": page_verrechnung, "Gutschrift erstellen": page_gutschrift, "Statistik": page_statistik,
              "Kunden": page_kunden, "CSV-Import": page_import, "Historie": page_historie}
@@ -1571,6 +1605,8 @@ def main():
         pages["Änderungsprotokoll"] = page_protokoll; pages["Benutzerverwaltung"] = page_benutzer
         pages["Dokumenten-Management"] = page_dokumente
     with st.sidebar:
+        st.button("Start", key="logo_home", help="Zur Startseite",
+                  on_click=lambda: st.session_state.update(nav=None))
         st.markdown(f"**Angemeldet:** {u.email}  \n**Rolle:** {u.rolle}"
                     + (f"  \n**Firmen:** {'Alle' if erlaubte_firmen(u) is None else (', '.join(erlaubte_firmen(u)) or 'keine')}"
                        if u.rolle == "Vertrieb" else ""))
@@ -1578,9 +1614,9 @@ def main():
         gcnt = nur_erlaubt(q("SELECT firma, COUNT(*) AS n FROM trommelbewegungen WHERE status='Gutschrift offen' GROUP BY firma"), u)
         badge = {"Verrechnung": len(zu_verrechnen(u)), "Gutschrift erstellen": int(gcnt.n.sum())}
         st.divider()
-        choice = st.radio("Bereich", list(pages), format_func=lambda nm: f"{nm} ({badge[nm]})" if nm in badge else nm)
+        choice = st.radio("Bereich", list(pages), index=None, key="nav", format_func=lambda nm: f"{nm} ({badge[nm]})" if nm in badge else nm)
     if st.session_state.get("flash"): st.success(st.session_state.pop("flash"))
-    try: pages[choice](u)
+    try: (pages[choice] if choice in pages else page_start)(u)
     except Forbidden as e: st.error(str(e))
 
 main()
