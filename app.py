@@ -1576,7 +1576,8 @@ def design_css():
     """Klickbares Logo (Seitenleiste) und drehendes Logo statt des Lade-Männchens."""
     img = f"url(data:image/jpeg;base64,{LOGO_B64})"
     st.markdown(f"""<style>
-    .st-key-logo_home button {{ background: {img} center / contain no-repeat; width: 76px; height: 76px; min-height: 76px;
+    .st-key-logo_home {{ display: flex; justify-content: center; }}
+    .st-key-logo_home button {{ background: {img} center / contain no-repeat; width: 120px; height: 120px; min-height: 120px;
         padding: 0; border: none; border-radius: 6px; color: transparent !important; box-shadow: none; }}
     .st-key-logo_home button:hover, .st-key-logo_home button:focus {{ border: none; color: transparent !important;
         background: {img} center / contain no-repeat; opacity: .85; }}
@@ -1584,8 +1585,8 @@ def design_css():
     [data-testid="stStatusWidget"] {{ position: relative; min-width: 34px; min-height: 34px; }}
     [data-testid="stStatusWidget"] > * {{ display: none !important; }}
     [data-testid="stStatusWidget"]::before {{ content: ""; display: block; width: 30px; height: 30px; border-radius: 4px;
-        background: {img} center / contain no-repeat; animation: hg-spin 1s linear infinite; }}
-    @keyframes hg-spin {{ from {{ transform: rotate(0deg); }} to {{ transform: rotate(360deg); }} }}
+        background: {img} center / contain no-repeat; animation: hg-spin 1.2s linear infinite; }}
+    @keyframes hg-spin {{ from {{ transform: perspective(120px) rotateY(0deg); }} to {{ transform: perspective(120px) rotateY(360deg); }} }}
     </style>""", unsafe_allow_html=True)
 
 def main():
