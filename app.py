@@ -117,9 +117,10 @@ def init_db():
         c.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_aktive_trommel ON trommelbewegungen "
                        f"(trommelnummer) WHERE {AKTIV_SQL}"))
     if os.getenv("DEMO") == "1": demo_seed()
-    with engine.begin() as c:  # Firma D1 sicherstellen (Mietdauer 6, Verrechnung nach 5 Monaten)
-        if not c.execute(select(dokumente.c.firma).where(dokumente.c.firma == "D1")).first():
-            c.execute(insert(dokumente).values(firma="D1", bezeichnung="", mietdauer_monate=6, verrechnung_nach_monate=5))
+    with engine.begin() as c:  # Standardfirmen sicherstellen (D1: Verrechnung nach 5 Monaten, alle anderen nach 6)
+        for fnr, vn in (("70", 6), ("71", 6), ("73", 6), ("C1", 6), ("D1", 5), ("D9", 6)):
+            if not c.execute(select(dokumente.c.firma).where(dokumente.c.firma == fnr)).first():
+                c.execute(insert(dokumente).values(firma=fnr, bezeichnung="", mietdauer_monate=6, verrechnung_nach_monate=vn))
     return True
 
 DEMO_PW = "Demo-Passwort-2026"
