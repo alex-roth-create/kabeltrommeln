@@ -980,14 +980,14 @@ def page_mahnliste(u):
     kd = d.drop_duplicates(["firma", "kundennummer"])[["firma", "kundennummer", "kundenname"]]
     cnt = d.groupby(["firma", "kundennummer"]).size()
     kunden_l = [(r.firma, r.kundennummer, sx(r.kundenname), int(cnt[(r.firma, r.kundennummer)])) for r in kd.itertuples()]
-    gueltig = {(k[0], k[1]): k for k in kunden_l}
-    def waehlen(fk, nk, lbl):
-        st.session_state.mahn_sel = (fk, nk); st.session_state.mahn_q = lbl
+    def lbl(k): return f"{k[1]} – {k[2]}  ·  Firma {k[0]}  ·  {k[3]} Trommeln"
+    optionen = {lbl(k): (k[0], k[1]) for k in sorted(kunden_l, key=lambda k: (k[1], k[0]))}
+    st.session_state.mahn_multi = [x for x in st.session_state.get("mahn_multi", []) if x in optionen]
+    def waehlen(l):
+        if l not in st.session_state.mahn_multi: st.session_state.mahn_multi = st.session_state.mahn_multi + [l]
+        st.session_state.mahn_q = ""
     with c2:
-        qtxt = st.text_input("Kunde (Kundennummer oder Name eingeben)", key="mahn_q").strip()
-    sel = st.session_state.get("mahn_sel")
-    if sel not in gueltig: sel = None
-    sel_lbl = f"{gueltig[sel][1]} – {gueltig[sel][2]}" if sel else None
+        qtxt = st.text_input("Kunde suchen (Kundennummer oder Name) – Vorschlag anklicken zum Hinzufügen", key="mahn_q").strip()
     # Sammel-PDF für alle Kunden der gewählten Firma (wird erst auf Klick erstellt)
     with c1:
         if st.button("📄 PDF für alle Kunden erstellen"):
@@ -998,33 +998,46 @@ def page_mahnliste(u):
         if ma and ma[0] == fsel:
             st.download_button(f"⬇ Alle Kunden ({fsel}) herunterladen – eine Seite je Kunde", ma[1],
                 file_name=f"Mahnlisten_{fsel}_{heute:%Y-%m-%d}.pdf", mime="application/pdf")
-    if not qtxt:
-        st.info("Kundennummer oder Name eingeben, dann den passenden Vorschlag anklicken."); return
-    if qtxt != sel_lbl:
+    if qtxt:
         toks = qtxt.lower().split()
         treffer = [k for k in kunden_l if all(t in f"{k[1]} {k[2]}".lower() for t in toks)]
         if not treffer: st.warning("Kein Kunde mit offenen Trommeln gefunden.")
         else:
-            st.caption(f"{len(treffer)} Vorschläge – zum Auswählen anklicken" + (" (die ersten 10)" if len(treffer) > 10 else ""))
+            st.caption(f"{len(treffer)} Vorschläge – zum Hinzufügen anklicken" + (" (die ersten 10)" if len(treffer) > 10 else ""))
             for k in sorted(treffer, key=lambda k: (k[1], k[0]))[:10]:
-                st.button(f"{k[1]} – {k[2]}   ·   Firma {k[0]}   ·   {k[3]} Trommeln", key=f"sug_{k[0]}_{k[1]}",
-                          on_click=waehlen, args=(k[0], k[1], f"{k[1]} – {k[2]}"))
-        return
-    f, n = sel
-    g = d[(d.firma == f) & (d.kundennummer == n)]
-    r0 = g.iloc[0]
-    st.markdown(f"**{r0.kundenname}** ({f} / {n})  \n"
-                f"Ansprechpartner: {sx(r0.ansprechpartner) or '–'}  \n"
-                f"E-Mail: {sx(r0.email) or '–'} · Versand aktiv: {'Ja' if r0.versand_aktiv else 'Nein'}")
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Trommeln gesamt", len(g)); m2.metric("Mietzeit überschritten", int((g.Status == "Mietzeit überschritten").sum()))
-    m3.metric("Verrechnet", int((g.Status == "Verrechnet").sum()))
-    show = pd.DataFrame(zeilen(g), columns=MAHN_SPALTEN)
-    for c in ("Auftragsdatum", "Mietzeitende"): show[c] = show[c].map(fmt)
-    st.dataframe(show, hide_index=True)
-    fn = re.sub(r"[^A-Za-z0-9._-]", "_", f"Mahnliste_{f}_{n}_{heute:%Y-%m-%d}")
-    st.download_button("⬇ PDF für diesen Kunden", mahn_pdf([(f, f"{r0.kundenname} ({f}/{n})",
-        sx(r0.ansprechpartner), zeilen(g))], dok_einstellungen()), file_name=fn + ".pdf", mime="application/pdf", type="primary")
+                st.button(f"➕ {lbl(k)}", key=f"sug_{k[0]}_{k[1]}", on_click=waehlen, args=(lbl(k),))
+    gew = st.multiselect("Ausgewählte Kunden (mehrere möglich, Eintrag mit ✕ entfernen)", list(optionen), key="mahn_multi")
+    if not gew:
+        st.info("Kunden über die Suche hinzufügen oder direkt im Feld oben auswählen."); return
+    sel = [optionen[x] for x in gew]
+    gruppen = []
+    for f, n in sel:
+        g = d[(d.firma == f) & (d.kundennummer == n)]
+        r0 = g.iloc[0]
+        gruppen.append((f, n, g, r0))
+    gesamt = pd.concat([x[2] for x in gruppen])
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Kunden", len(gruppen)); m2.metric("Trommeln gesamt", len(gesamt))
+    m3.metric("Mietzeit überschritten", int((gesamt.Status == "Mietzeit überschritten").sum()))
+    m4.metric("Verrechnet", int((gesamt.Status == "Verrechnet").sum()))
+    pdf_gr = [(f, f"{r0.kundenname} ({f}/{n})", sx(r0.ansprechpartner), zeilen(g)) for f, n, g, r0 in gruppen]
+    st.download_button(f"⬇ PDF für {len(gruppen)} ausgewählte Kunden – eine Seite je Kunde",
+        mahn_pdf(pdf_gr, dok_einstellungen()), file_name=f"Mahnlisten_Auswahl_{heute:%Y-%m-%d}.pdf",
+        mime="application/pdf", type="primary", key="mahn_pdf_sel")
+    for f, n, g, r0 in gruppen:
+        st.divider()
+        st.markdown(f"**{r0.kundenname}** ({f} / {n})  \n"
+                    f"Ansprechpartner: {sx(r0.ansprechpartner) or '–'}  \n"
+                    f"E-Mail: {sx(r0.email) or '–'} · Versand aktiv: {'Ja' if r0.versand_aktiv else 'Nein'}  \n"
+                    f"{len(g)} Trommeln · {int((g.Status == 'Mietzeit überschritten').sum())} Mietzeit überschritten · "
+                    f"{int((g.Status == 'Verrechnet').sum())} verrechnet")
+        show = pd.DataFrame(zeilen(g), columns=MAHN_SPALTEN)
+        for c in ("Auftragsdatum", "Mietzeitende"): show[c] = show[c].map(fmt)
+        st.dataframe(show, hide_index=True)
+        fn = re.sub(r"[^A-Za-z0-9._-]", "_", f"Mahnliste_{f}_{n}_{heute:%Y-%m-%d}")
+        st.download_button("⬇ PDF nur für diesen Kunden", mahn_pdf([(f, f"{r0.kundenname} ({f}/{n})",
+            sx(r0.ansprechpartner), zeilen(g))], dok_einstellungen()), file_name=fn + ".pdf", mime="application/pdf",
+            key=f"mahn_pdf_{f}_{n}")
 
 def page_eingang(u):
     st.header("Trommeleingang")
