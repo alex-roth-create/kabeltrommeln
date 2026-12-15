@@ -333,8 +333,11 @@ def check_ausgang(conn, firma, knr, auftrag, trommel, datum):
         err.append(f"Trommel {trommel} hat bereits einen offenen Vorgang.")
     return err
 
-def ausgang_buchen(firma, knr, auftrag, trommel, datum, info):
+def ausgang_buchen(firma, knr, auftrag, trommel, datum, info, verr_datum=None, verr_nr=None):
+    """Optional mit Verrechnungsdatum und -nummer (CSV-Import): Die Trommel wird dann gleich als Verrechnet angelegt."""
     require("ausgang")
+    verr = verr_datum is not None and bool((verr_nr or "").strip())
+    if verr: require("verrechnung")
     firma, knr, auftrag, trommel = norm_firma(firma), norm_knr(knr), auftrag.strip(), trommel.strip()
     monate = mietdauer(firma)  # Mietdauer der Firma (vor der Transaktion lesen)
     with engine.begin() as c:
@@ -343,11 +346,14 @@ def ausgang_buchen(firma, knr, auftrag, trommel, datum, info):
         try:
             res = c.execute(insert(bewegungen).values(firma=firma, kundennummer=knr, auftragsnummer=auftrag,
                 trommelnummer=trommel, auftragsdatum=datum, mietzeit_bis=mietzeit_bis(datum, monate),
-                infotext=(info or "").strip(), status="Offen"))
+                infotext=(info or "").strip(), status="Verrechnet" if verr else "Offen",
+                verrechnungsdatum=verr_datum if verr else None, verrechnungsnummer=verr_nr.strip() if verr else None))
         except IntegrityError:
             return [f"Trommel {trommel} hat bereits einen offenen Vorgang."]
+        bid_ = res.inserted_primary_key[0]
         logw(c, "Ausgang gebucht", f"Auftrag {auftrag}; Auftragsdatum {fmt(datum)}; Mietzeit bis {fmt(mietzeit_bis(datum, monate))}",
-             firma, knr, trommel, res.inserted_primary_key[0])
+             firma, knr, trommel, bid_)
+        if verr: logw(c, "Verrechnet", f"Verrechnungsnr. {verr_nr.strip()}; Datum {fmt(verr_datum)} (CSV-Import)", firma, knr, trommel, bid_)
     return []
 
 def eingang_buchen(bew_id, eingang):
@@ -1215,7 +1221,10 @@ def import_kunden(df, u):
 def import_trommeln(df):
     rows = pd.DataFrame({"Firma": col(df, "firma").map(norm_firma), "Kundennummer": col(df, "kundennummer", "kundennr").map(norm_knr),
         "Auftragsnummer": col(df, "auftragsnummer", "auftrag").str.strip(), "Trommelnummer": col(df, "trommelnummer", "trommel").str.strip(),
-        "Auftragsdatum": col(df, "auftragsdatum", "datum").map(parse_date), "Infotext": col(df, "infotext", "info")})
+        "Auftragsdatum": col(df, "auftragsdatum", "datum").map(parse_date), "Infotext": col(df, "infotext", "info"),
+        "Verrechnungsdatum": col(df, "verrechnungsdatum", "verrechnetam").map(lambda x: parse_date(x) if str(x).strip() else None),
+        "Verrechnungsnummer": col(df, "verrechnungsnummer", "verrechnungsnr").str.strip()})
+    vd_roh = col(df, "verrechnungsdatum", "verrechnetam").astype(str).str.strip()
     cust = {(r.firma, r.kundennummer) for r in q("SELECT firma,kundennummer FROM kunden").itertuples()}
     offen = set(q(f"SELECT trommelnummer FROM trommelbewegungen WHERE {AKTIV_SQL}").trommelnummer)
     err, seen = [], set()
@@ -1228,6 +1237,9 @@ def import_trommeln(df):
         elif not r[2]: e = "Auftragsnummer fehlt"
         elif not r[3]: e = "Trommelnummer fehlt"
         elif r[4] is None: e = "Auftragsdatum ungültig"
+        elif vd_roh.iloc[len(err)] and r[6] is None: e = "Verrechnungsdatum ungültig"
+        elif (r[6] is None) != (not r[7]): e = "Verrechnungsdatum und Verrechnungsnummer nur gemeinsam angeben"
+        elif r[6] is not None and r[6] < r[4]: e = "Verrechnungsdatum liegt vor dem Auftragsdatum"
         elif r[3] in offen: e = "Trommel hat bereits offenen Vorgang"
         elif r[3] in seen: e = "Trommel in Datei mehrfach (nur ein offener Vorgang möglich)"
         if not e: seen.add(r[3])
@@ -1235,16 +1247,18 @@ def import_trommeln(df):
     rows.insert(0, "Zeile", range(2, len(rows) + 2))
     reg = firmen_regeln()
     rows["Mietzeit bis"] = [mietzeit_bis(d, mietdauer(fm, reg)) if d else None for d, fm in zip(rows["Auftragsdatum"], rows["Firma"])]
-    rows["Status"] = ["Fehler" if e else "OK" for e in err]; rows["Fehler"] = err
+    rows["Status"] = ["Fehler" if e else ("OK + verrechnet" if (r7 is not None and r8) else "OK")
+                      for e, r7, r8 in zip(err, rows["Verrechnungsdatum"], rows["Verrechnungsnummer"])]
+    rows["Fehler"] = err
     show = rows.copy()
-    for c in ("Auftragsdatum", "Mietzeit bis"): show[c] = show[c].map(lambda d: fmt(d) if d else "")
+    for c in ("Auftragsdatum", "Mietzeit bis", "Verrechnungsdatum"): show[c] = show[c].map(lambda d: fmt(d) if d else "")
     st.subheader("Vorschau"); st.dataframe(show, hide_index=True)
-    ok = rows[rows.Status == "OK"]; bad = len(rows) - len(ok)
+    ok = rows[rows.Status.isin(["OK", "OK + verrechnet"])]; bad = len(rows) - len(ok)
     st.write(f"Gültig: {len(ok)} · Fehlerhaft (werden nicht importiert): {bad}")
     if len(ok) and st.button("Gültige Trommeln jetzt importieren", type="primary"):
         n, fails = 0, []
         for r in ok.itertuples(index=False):
-            try: e = ausgang_buchen(r[1], r[2], r[3], r[4], r[5], r[6])
+            try: e = ausgang_buchen(r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8])
             except Forbidden as ex_: st.error(str(ex_)); return
             if e: fails.append(f"Zeile {r[0]}: {'; '.join(e)}")
             else: n += 1
