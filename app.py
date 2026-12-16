@@ -104,8 +104,12 @@ dokumente = Table("firmen_dokumente", md,
     Column("mietdauer_monate", Integer),          # Standard 6
     Column("verrechnung_nach_monate", Integer))   # Anzeige unter "Verrechnung" nach X Monaten (Standard 6)
 
-@st.cache_resource
 def init_db():
+    """Tabellen anlegen/erweitern. Der Cache hängt an der Tabellenliste, damit neue Tabellen nach einem Update sofort angelegt werden."""
+    return _init_db(",".join(sorted(md.tables)))
+
+@st.cache_resource
+def _init_db(schema_key):
     md.create_all(engine)
     # Migration für bestehende Datenbanken (neue Spalten + neuer Index)
     have = {c["name"] for c in inspect(engine).get_columns("trommelbewegungen")}
