@@ -1746,6 +1746,12 @@ def main():
     if u.rolle == "Admin":
         pages["Änderungsprotokoll"] = page_protokoll; pages["Benutzerverwaltung"] = page_benutzer
         pages["Dokumenten-Management"] = page_dokumente
+    if "Fehler Trommeln" in pages and "Gutschrift erstellen" in pages:  # Menüreihenfolge: direkt unter „Gutschrift erstellen“
+        neu = {}
+        for k_, v_ in pages.items():
+            if k_ != "Fehler Trommeln": neu[k_] = v_
+            if k_ == "Gutschrift erstellen": neu["Fehler Trommeln"] = pages["Fehler Trommeln"]
+        pages = neu
     with st.sidebar:
         st.button("Start", key="logo_home", help="Zur Startseite",
                   on_click=lambda: st.session_state.update(nav=None))
