@@ -86,6 +86,15 @@ protokoll = Table("protokoll", md,
     Column("bewegung_id", Integer), Column("details", Text),
     Index("ix_protokoll_bewegung", "bewegung_id"))
 
+# Eingänge, die nicht gebucht werden konnten (Trommel nicht vorhanden / nicht beim Kunden)
+eingang_fehler = Table("eingang_fehler", md,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("zeit", DateTime, nullable=False), Column("benutzer", String(255)),
+    Column("trommelnummer", String(50), nullable=False), Column("eingangsdatum", Date),
+    Column("grund", Text), Column("status", String(20), nullable=False, default="Offen"),
+    Column("erledigt_am", DateTime), Column("erledigt_von", String(255)), Column("bemerkung", Text),
+    Index("ix_eingang_fehler_status", "status"))
+
 # Dokumenteinstellungen je Firma (PDF-Mahnlisten): Fußzeile, Infotext, Logo
 dokumente = Table("firmen_dokumente", md,
     Column("firma", String(2), primary_key=True),
@@ -136,7 +145,7 @@ def demo_seed():
         if c.execute(select(func.count()).select_from(benutzer)).scalar(): return
         pw = hash_pw(DEMO_PW)
         for em, rolle, fi in (("admin@demo.at", "Admin", "*"), ("verwaltung@demo.at", "Verwaltung", "*"),
-                              ("vertrieb@demo.at", "Vertrieb", "70,71")):
+                              ("vertrieb@demo.at", "Vertrieb", "70,71"), ("wareneingang@demo.at", "Wareneingang", "*")):
             c.execute(insert(benutzer).values(email=em, passwort_hash=pw, rolle=rolle, aktiv=True, firmen=fi))
         namen = ["Elektro Huber", "Elektro Gruber", "Bau Steiner", "Installationen Berger", "Elektrotechnik Wagner",
                  "Haustechnik Müller", "Solar Pichler", "Energie Maier", "Netzbau Hofer", "Tiefbau Leitner"]
@@ -183,14 +192,15 @@ def q(sql, **p):
         return pd.read_sql(text(sql), c, params=p)
 
 # ------------------------------------------------------------------ Rechte
-ROLES = ["Admin", "Verwaltung", "Vertrieb"]
+ROLES = ["Admin", "Verwaltung", "Vertrieb", "Wareneingang"]
 PERM = {
-    "ausgang": {"Admin", "Verwaltung"}, "eingang": {"Admin", "Verwaltung"},
+    "ausgang": {"Admin", "Verwaltung"}, "eingang": {"Admin", "Verwaltung", "Wareneingang"},
+    "fehler_sehen": {"Admin", "Verwaltung", "Wareneingang"}, "fehler_bearbeiten": {"Admin", "Verwaltung"},
     "trommel_import": {"Admin", "Verwaltung"},
     "verrechnung": {"Admin", "Verwaltung"}, "gutschrift": {"Admin", "Verwaltung"},
     "kunden": {"Admin", "Verwaltung", "Vertrieb"}, "kunden_import": {"Admin", "Verwaltung"},
     "lesen": {"Admin", "Verwaltung", "Vertrieb"}, "benutzer": {"Admin"}, "dokumente": {"Admin"}, "protokoll": {"Admin"},
-    "korrektur": {"Admin", "Verwaltung"},
+    "korrektur": {"Admin", "Verwaltung"}, "versandlog": {"Admin", "Verwaltung"},
 }
 class Forbidden(Exception): ...
 
@@ -369,6 +379,37 @@ def eingang_buchen(bew_id, eingang):
         logw(c, "Eingang gebucht", f"{r.status} → {neu}; Eingangsdatum {fmt(eingang)}", r.firma, r.kundennummer,
              r.trommelnummer, bew_id)
     return None, neu
+
+def fehler_speichern(items, eingang):
+    """items: Liste (trommelnummer, grund). Legt nicht buchbare Eingänge unter „Fehler Trommeln“ ab."""
+    require("eingang")
+    with engine.begin() as c:
+        for t, grund in items:
+            c.execute(insert(eingang_fehler).values(zeit=jetzt(), benutzer=st.session_state.get("mail"), trommelnummer=t,
+                      eingangsdatum=eingang, grund=grund, status="Offen"))
+            logw(c, "Eingang nicht buchbar", f"{grund}; Eingangsdatum {fmt(eingang)}", trommel=t)
+
+def fehler_bearbeiten(ids, bemerkung, nachbuchen=False):
+    """Fehler-Trommeln erledigen oder erneut buchen. Rückgabe: (erledigt, Meldungen)."""
+    require("fehler_bearbeiten")
+    n, meld = 0, []
+    for fid in ids:
+        with engine.connect() as c0:
+            f = c0.execute(select(eingang_fehler).where(eingang_fehler.c.id == fid, eingang_fehler.c.status == "Offen")).first()
+        if not f: continue
+        text_ = (bemerkung or "").strip()
+        if nachbuchen:
+            r = offen_get(f.trommelnummer)
+            if not r: meld.append(f"{f.trommelnummer}: weiterhin keine offene Buchung."); continue
+            err, neu = eingang_buchen(int(r.id), f.eingangsdatum or date.today())
+            if err: meld.append(f"{f.trommelnummer}: {err}"); continue
+            text_ = (text_ + " " if text_ else "") + f"Nachgebucht ({neu})."
+        with engine.begin() as c:
+            c.execute(update(eingang_fehler).where(eingang_fehler.c.id == fid).values(
+                status="Erledigt", erledigt_am=jetzt(), erledigt_von=st.session_state.get("mail"), bemerkung=text_))
+            logw(c, "Fehler-Trommel erledigt", text_, trommel=f.trommelnummer)
+        n += 1
+    return n, meld
 
 def verrechnung_speichern(changes):
     """changes: Liste (art, id, datum, nummer); art 'set' = verrechnet, 'undo' = zurück auf Offen."""
@@ -583,7 +624,7 @@ def login_page():
     st.title("🔌 Kabeltrommel-Verwaltung")
     if os.getenv("DEMO") == "1":
         st.info(f"**Demo-Modus** – Beispieldaten, keine echten Kunden.  \nZugänge: `admin@demo.at` (alles), "
-                f"`verwaltung@demo.at` (Buchungen), `vertrieb@demo.at` (nur Ansicht, Firmen 70 und 71)  \n"
+                f"`verwaltung@demo.at` (Buchungen), `vertrieb@demo.at` (nur Ansicht, Firmen 70 und 71), `wareneingang@demo.at` (nur Trommeleingang)  \n"
                 f"Passwort für alle: `{DEMO_PW}`")
     with engine.connect() as c:
         n = c.execute(select(func.count()).select_from(benutzer)).scalar()
@@ -1071,7 +1112,10 @@ def page_eingang(u):
             for pos, t in raw:
                 r = offen_get(t); fehler, ziel = "", ""
                 if t in seen: fehler = "Doppelt eingegeben"
-                elif not r: fehler = "Kein offener Vorgang gefunden"
+                elif not r:
+                    zuletzt = q("SELECT status,firma,kundennummer FROM trommelbewegungen WHERE trommelnummer=:t ORDER BY id DESC LIMIT 1", t=t)
+                    fehler = ("Trommel nicht vorhanden (nie ausgegeben)" if zuletzt.empty else
+                              f"Trommel nicht beim Kunden (zuletzt: {zuletzt.status.iloc[0]}, {zuletzt.firma.iloc[0]}/{zuletzt.kundennummer.iloc[0]})")
                 elif ed < pd.to_datetime(r.auftragsdatum).date(): fehler = "Eingangsdatum liegt vor dem Auftragsdatum"
                 else: ziel = "Gutschrift erstellen" if r.status == "Verrechnet" else "Historie"
                 seen.add(t)
@@ -1085,10 +1129,13 @@ def page_eingang(u):
     ok = [r for r in rows if not r["Fehler"]]
     st.subheader(f"Kontrolle – Eingangsdatum {fmt(ed)}")
     st.dataframe(pd.DataFrame(rows).drop(columns=["id"]), hide_index=True)
-    st.write(f"Buchbar: **{len(ok)}** · Fehlerhaft (werden nicht gebucht): **{len(rows) - len(ok)}**")
+    fehl = [r for r in rows if r["Fehler"] and r["Fehler"] != "Doppelt eingegeben"]
+    st.write(f"Buchbar: **{len(ok)}** · Fehler: **{len(rows) - len(ok)}**"
+             + (f" – davon **{len(fehl)}** kommen nach „Fehler Trommeln“ (Doppelte werden ignoriert)." if fehl else ""))
     b1, b2, _ = st.columns([1, 1, 3])
     with b1:
-        buchen = st.button(f"{len(ok)} Trommeln jetzt buchen", type="primary", disabled=not ok)
+        buchen = st.button(f"{len(ok)} buchen" + (f" + {len(fehl)} Fehler ablegen" if fehl else ""), type="primary",
+                           disabled=not ok and not fehl)
     with b2:
         if st.button("Zurück zur Eingabe"): st.session_state.se_pending = None; st.rerun()
     if buchen:
@@ -1099,10 +1146,51 @@ def page_eingang(u):
             if err: fails.append(f"{r['Trommelnummer']}: {err}")
             else:
                 done += 1; gut += neu == "Gutschrift offen"; hist += neu == "Eingegangen"
+        zu_fehler = [(r["Trommelnummer"], r["Fehler"]) for r in fehl] + \
+                    [(x.split(": ", 1)[0], x.split(": ", 1)[1]) for x in fails]
+        if zu_fehler:
+            try: fehler_speichern(zu_fehler, ed)
+            except Forbidden as e: st.error(str(e)); return
         st.session_state.se_pending = None; st.session_state.se_k = k + 1
         st.session_state.flash = (f"{done} Trommeln gebucht: {hist} in die Historie, {gut} zu „Gutschrift erstellen“."
-                                  + (f" Fehler bei: {'; '.join(fails)}" if fails else ""))
+                                  + (f" {len(zu_fehler)} Trommeln unter „Fehler Trommeln“ abgelegt." if zu_fehler else ""))
         st.rerun()
+
+def page_fehler(u):
+    st.header("Fehler Trommeln")
+    if u.rolle not in PERM["fehler_sehen"]: st.warning("Keine Berechtigung."); return
+    kann = u.rolle in PERM["fehler_bearbeiten"]
+    st.caption("Hier landen Trommeln, deren Eingang nicht gebucht werden konnte (z. B. Trommel nicht vorhanden oder nicht beim Kunden). "
+               "Verwaltung/Admin klären den Fall, buchen ihn erneut oder markieren ihn als erledigt.")
+    c1, _ = st.columns([1, 3])
+    with c1: sicht = st.radio("Anzeigen", ["Offen", "Erledigt", "Alle"], horizontal=True, key="fe_s")
+    df = q("SELECT id,zeit,benutzer,trommelnummer,eingangsdatum,grund,status,erledigt_am,erledigt_von,bemerkung "
+           "FROM eingang_fehler ORDER BY id DESC LIMIT 5000")
+    if sicht != "Alle": df = df[df.status == sicht]
+    if df.empty: st.success("Keine Einträge." if sicht != "Offen" else "Keine offenen Fehler-Trommeln."); return
+    d = lambda x: pd.to_datetime(x).dt.strftime("%d.%m.%Y %H:%M") if len(x) else x
+    out = pd.DataFrame({"id": df.id, "Erfasst": d(df.zeit), "Von": df.benutzer, "Trommelnummer": df.trommelnummer,
+        "Eingangsdatum": pd.to_datetime(df.eingangsdatum).dt.strftime("%d.%m.%Y"), "Grund": df.grund, "Status": df.status,
+        "Erledigt am": [fmt(pd.to_datetime(x)) if pd.notna(x) else "" for x in df.erledigt_am],
+        "Erledigt von": df.erledigt_von.fillna(""), "Bemerkung": df.bemerkung.fillna("")})
+    st.caption(f"{len(out)} Einträge")
+    st.dataframe(out.drop(columns=["id"]), hide_index=True)
+    xlsx_button(out.drop(columns=["id"]), "Fehler_Trommeln", "x_fehler")
+    offen = out[out.Status == "Offen"]
+    if not kann or offen.empty: return
+    st.subheader("Bearbeiten")
+    lab = {f"{r.Trommelnummer} · {r.Erfasst} · {r.Grund}": int(r.id) for r in offen.itertuples()}
+    sel = st.multiselect("Einträge wählen", list(lab), key="fe_sel")
+    bem = st.text_input("Bemerkung (optional)", key="fe_bem")
+    a, b, _ = st.columns([1, 1, 2])
+    with a: nach = st.button("Erneut buchen", help="Bucht den Eingang, falls die Trommel inzwischen beim Kunden steht (z. B. Ausgang nachgetragen)")
+    with b: erl = st.button("Als erledigt markieren")
+    if (nach or erl) and not sel: st.warning("Bitte Einträge wählen.")
+    elif nach or erl:
+        try: n, meld = fehler_bearbeiten([lab[x] for x in sel], bem, nachbuchen=nach)
+        except Forbidden as e: st.error(str(e)); return
+        for m in meld: st.warning(m)
+        if n: st.session_state.flash = f"{n} Einträge erledigt."; st.rerun()
 
 def page_statistik(u):
     st.header("Statistik")
@@ -1546,6 +1634,24 @@ def page_protokoll(u):
     st.dataframe(out, hide_index=True)
     xlsx_button(out, "Aenderungsprotokoll", "x_prot")
 
+def page_versandlog(u):
+    st.header("Versandprotokoll")
+    try: require("versandlog")
+    except Forbidden as e: st.error(str(e)); return
+    st.caption("Mahnlisten, die per E-Mail verschickt wurden (automatischer Monatsversand). Abgelegt vom Skript versand.py.")
+    df = q("""SELECT v.gesendet_am, v.firma, v.kundennummer, k.kundenname, v.empfaenger, v.trommelnummern, v.art, v.gesendet_von
+        FROM versandprotokoll v LEFT JOIN kunden k ON k.firma=v.firma AND k.kundennummer=v.kundennummer
+        ORDER BY v.id DESC LIMIT 5000""")
+    if df.empty: st.info("Noch kein E-Mail-Versand protokolliert."); return
+    out = pd.DataFrame({"Gesendet am": pd.to_datetime(df.gesendet_am).dt.strftime("%d.%m.%Y %H:%M"), "Firma": df.firma,
+        "Kundennr.": df.kundennummer, "Kunde": df.kundenname, "Empfänger": df.empfaenger, "Trommeln": df.trommelnummern,
+        "Art": df.art, "Gesendet von": df.gesendet_von})
+    s_ = st.text_input("🔍 Suche").strip().lower()
+    if s_: out = out[out.astype(str).apply(lambda c: c.str.lower().str.contains(s_, regex=False)).any(axis=1)]
+    st.caption(f"{len(out)} Einträge")
+    st.dataframe(out, hide_index=True)
+    xlsx_button(out, "Versandprotokoll", "x_versand")
+
 def page_benutzer(u):
     st.header("Benutzerverwaltung")
     try: require("benutzer")
@@ -1628,6 +1734,9 @@ def main():
              "Verrechnung": page_verrechnung, "Gutschrift erstellen": page_gutschrift, "Statistik": page_statistik,
              "Kunden": page_kunden, "CSV-Import": page_import, "Historie": page_historie}
     if u.rolle in PERM["korrektur"]: pages["Korrektur / Storno"] = page_korrektur
+    if u.rolle in PERM["fehler_sehen"]: pages["Fehler Trommeln"] = page_fehler
+    if u.rolle == "Wareneingang": pages = {"Trommeleingang": page_eingang, "Fehler Trommeln": page_fehler}
+    if u.rolle in PERM["versandlog"]: pages["Versandprotokoll"] = page_versandlog
     if u.rolle == "Vertrieb":
         for x in ("Trommelausgang", "Trommeleingang", "CSV-Import"): pages.pop(x)
     if u.rolle == "Admin":
@@ -1641,11 +1750,14 @@ def main():
                        if u.rolle == "Vertrieb" else ""))
         if st.button("Abmelden"): st.session_state.clear(); st.rerun()
         gcnt = nur_erlaubt(q("SELECT firma, COUNT(*) AS n FROM trommelbewegungen WHERE status='Gutschrift offen' GROUP BY firma"), u)
-        badge = {"Verrechnung": len(zu_verrechnen(u)), "Gutschrift erstellen": int(gcnt.n.sum())}
+        nfe = int(q("SELECT COUNT(*) AS n FROM eingang_fehler WHERE status='Offen'").n.iloc[0]) if u.rolle in PERM["fehler_sehen"] else 0
+        badge = {"Fehler Trommeln": nfe} if u.rolle == "Wareneingang" else \
+                {"Verrechnung": len(zu_verrechnen(u)), "Gutschrift erstellen": int(gcnt.n.sum()), "Fehler Trommeln": nfe}
         st.divider()
         choice = st.radio("Bereich", list(pages), index=None, key="nav", format_func=lambda nm: f"{nm} ({badge[nm]})" if nm in badge else nm)
     if st.session_state.get("flash"): st.success(st.session_state.pop("flash"))
-    try: (pages[choice] if choice in pages else page_start)(u)
+    try: (pages[choice] if choice in pages else (page_eingang if u.rolle == "Wareneingang" else page_start))(u)
     except Forbidden as e: st.error(str(e))
 
-main()
+if __name__ == "__main__":  # beim Import (z. B. durch versand.py) nicht starten
+    main()
