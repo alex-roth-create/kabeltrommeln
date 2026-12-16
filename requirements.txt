@@ -7,7 +7,3 @@ sqlalchemy
 # für PostgreSQL zusätzlich: psycopg2-binary
 openpyxl
 tzdata
-pypdf
-pytesseract
-pillow
-pypdfium2
