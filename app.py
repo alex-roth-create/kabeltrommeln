@@ -1045,147 +1045,6 @@ def page_mahnliste(u):
             sx(r0.ansprechpartner), zeilen(g))], dok_einstellungen()), file_name=fn + ".pdf", mime="application/pdf",
             key=f"mahn_pdf_{f}_{n}")
 
-# ------------------------------------------------------------------ Kommissionierliste einlesen (PDF / Foto / Scan)
-def ocr_bild(img):
-    """Text aus einem Bild lesen (Tesseract). Wirft RuntimeError mit Hinweis, wenn Tesseract fehlt."""
-    from PIL import ImageOps
-    try:
-        import pytesseract
-    except ImportError:
-        raise RuntimeError("Das Paket „pytesseract“ fehlt (pip install pytesseract).")
-    win = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-    if os.name == "nt" and os.path.exists(win): pytesseract.pytesseract.tesseract_cmd = win
-    img = ImageOps.exif_transpose(img).convert("L")
-    if img.width < 3600:  # kleine Scans vergrößern – verbessert die Erkennung deutlich
-        f = 3600 / img.width
-        img = img.resize((3600, int(img.height * f)))
-    try:
-        sprachen = pytesseract.get_languages()
-        lang = "deu" if "deu" in sprachen else "eng"
-        return "\n".join(pytesseract.image_to_string(img, config=f"--psm {psm}", lang=lang) for psm in (6, 11))
-    except pytesseract.TesseractNotFoundError:
-        raise RuntimeError("Tesseract (Texterkennung) ist auf diesem Rechner nicht installiert.")
-
-def komm_texte(name, data):
-    """Liefert Liste (Seitenbezeichnung, Text, Vorschaubild|None) für eine hochgeladene Datei."""
-    from PIL import Image
-    out = []
-    if name.lower().endswith(".pdf"):
-        import pypdf
-        rd = pypdf.PdfReader(io.BytesIO(data))
-        for i, pg in enumerate(rd.pages, 1):
-            txt = pg.extract_text() or ""
-            if len(txt.strip()) >= 40:
-                out.append((f"{name} S.{i}", txt, None)); continue
-            try:
-                import pypdfium2 as pdfium
-            except ImportError:
-                raise RuntimeError("PDF ist ein Scan (ohne Text) – dafür wird das Paket „pypdfium2“ benötigt.")
-            pil = pdfium.PdfDocument(data)[i - 1].render(scale=3).to_pil()
-            out.append((f"{name} S.{i}", ocr_bild(pil), pil))
-    else:
-        img = Image.open(io.BytesIO(data))
-        out.append((name, ocr_bild(img), img))
-    return out
-
-KABEL_RE = re.compile(r"\b[A-Z][A-Z0-9()/]*(?:-[A-Z0-9()]+)*\s+\d+\s*[xX]\s*\d+(?:[.,]\d+)?[^\n>]*")
-TROMMEL_RE = re.compile(r"\b(\d{2}[A-Z]{2})\s?(\d{4,6})\b")
-
-def komm_parse(text):
-    """Felder aus dem Text einer Kommissionierliste. Rückgabe: Liste von Zeilen-Dictionaries (eine je Kabeltyp)."""
-    t = text.replace("\r", "")
-    m = re.search(r"Auftr\w*[.:]*\s*(\d{8,10})", t)
-    auftr = m.group(1) if m else ""
-    m = re.search(r"Kunden\w*[.:]*\s*(\d{3,8})", t)
-    knr = m.group(1) if m else ""
-    m = re.search(r"Lieferdat\w*[.:]*\s*(\d{1,2}\.\d{1,2}\.\d{2,4})", t)
-    datum = parse_date(m.group(1)) if m else None
-    typen = []
-    for ln in t.splitlines():
-        k = KABEL_RE.search(ln.strip())
-        if k:
-            x = re.sub(r"\s+", " ", k.group(0)).strip()
-            if x not in typen: typen.append(x)
-    m = TROMMEL_RE.search(t)
-    trommel = f"{m.group(1)} {m.group(2)}" if m else ""
-    base = {"Firma": auftr[:2], "Kundennummer": knr, "Auftragsnummer": auftr[2:], "Auftragsdatum": datum}
-    return [dict(base, Trommelnummer=trommel if i == 0 else "", Infotext=ty) for i, ty in enumerate(typen or [""])]
-
-def kunde_aufloesen(firma, knr):
-    """Kundennummer wie in der Datenbank (führende Nullen werden bei Bedarf ignoriert)."""
-    knr = norm_knr(knr)
-    kd = q("SELECT kundennummer FROM kunden WHERE firma=:f", f=firma)
-    if knr in set(kd.kundennummer): return knr
-    treffer = [k for k in kd.kundennummer if k.lstrip("0") == knr.lstrip("0") and knr.lstrip("0")]
-    return treffer[0] if len(treffer) == 1 else knr
-
-def page_kommliste(u):
-    st.header("Kommissionierliste einlesen")
-    if u.rolle not in PERM["ausgang"]: st.warning("Keine Berechtigung."); return
-    st.caption("PDF, Scan oder Foto der Kommissionierliste hochladen. Firma und Auftragsnummer (aus „Auftr:“), Kundennummer, "
-               "Lieferdatum und Kabeltyp werden automatisch gelesen. Die handschriftliche Trommelnummer trägst du in der "
-               "Tabelle ein. Danach prüfen und buchen.")
-    ups = st.file_uploader("Kommissionierlisten (mehrere möglich)", type=["pdf", "jpg", "jpeg", "png"],
-                           accept_multiple_files=True, key=f"komm_up_{st.session_state.get('komm_k', 0)}")
-    if not ups: return
-    cache = st.session_state.setdefault("komm_cache", {})
-    rows, bilder = [], []
-    for f in ups:
-        data = f.getvalue(); key = (f.name, len(data))
-        if key not in cache:
-            with st.spinner(f"Lese {f.name} …"):
-                try:
-                    seiten = komm_texte(f.name, data)
-                    cache[key] = [(nm, komm_parse(tx), im) for nm, tx, im in seiten]
-                except Exception as e:
-                    st.error(f"{f.name}: {e}"); continue
-        for nm, zeilen_, im in cache[key]:
-            for z in zeilen_: rows.append(dict(z, Quelle=nm))
-            if im is not None: bilder.append((nm, im))
-    if not rows: return
-    df = pd.DataFrame(rows)
-    df["Auftragsdatum"] = pd.to_datetime(df["Auftragsdatum"]).dt.date
-    df.insert(0, "Buchen", True)
-    st.markdown("**Gelesene Daten – bitte prüfen und die Trommelnummer ergänzen:**")
-    ed = st.data_editor(df, hide_index=True, num_rows="fixed", disabled=["Quelle"], key=f"komm_ed_{len(rows)}_{hash(tuple(sorted(cache)))}",
-        column_config={"Buchen": st.column_config.CheckboxColumn("Buchen"),
-                       "Auftragsdatum": st.column_config.DateColumn("Auftragsdatum", **DATUM)})
-    # Prüfung der aktuellen Eingaben
-    meldungen, ok_idx, gesehen = [], [], set()
-    aktiv = set(q(f"SELECT trommelnummer FROM trommelbewegungen WHERE {AKTIV_SQL}").trommelnummer)
-    for i, r in ed.iterrows():
-        if not r["Buchen"]: meldungen.append("übersprungen"); continue
-        fm, kn = norm_firma(str(r["Firma"] or "")), norm_knr(str(r["Kundennummer"] or ""))
-        kn = kunde_aufloesen(fm, kn) if len(fm) == 2 and kn else kn
-        tr, au = str(r["Trommelnummer"] or "").strip(), str(r["Auftragsnummer"] or "").strip()
-        dat = to_date(r["Auftragsdatum"])
-        e = None
-        if len(fm) != 2: e = "Firma ungültig"
-        elif not kn or q("SELECT 1 FROM kunden WHERE firma=:f AND kundennummer=:k", f=fm, k=kn).empty: e = f"Kunde {fm}/{kn} nicht in Kundendatenbank"
-        elif not au: e = "Auftragsnummer fehlt"
-        elif not tr: e = "Trommelnummer fehlt – bitte eintragen"
-        elif dat is None: e = "Datum fehlt"
-        elif tr in aktiv: e = "Trommel hat bereits einen offenen Vorgang"
-        elif tr in gesehen: e = "Trommelnummer doppelt in dieser Liste"
-        if not e: gesehen.add(tr); ok_idx.append((i, fm, kn, au, tr, dat, str(r["Infotext"] or "")))
-        meldungen.append(e or "✓ bereit")
-    st.dataframe(pd.DataFrame({"Zeile": range(1, len(meldungen) + 1), "Prüfung": meldungen}), hide_index=True)
-    if bilder:
-        with st.expander("Original anzeigen (zum Vergleichen, z. B. der handschriftlichen Nummer)"):
-            for nm, im in bilder: st.image(im, caption=nm)
-    if ok_idx and st.button(f"{len(ok_idx)} Trommelausgänge buchen", type="primary"):
-        n, fails = 0, []
-        for i, fm, kn, au, tr, dat, info in ok_idx:
-            try: e = ausgang_buchen(fm, kn, au, tr, dat, info)
-            except Forbidden as ex_: st.error(str(ex_)); return
-            if e: fails.append(f"Zeile {i + 1}: {'; '.join(e)}")
-            else: n += 1
-        if not fails:
-            st.session_state.komm_k = st.session_state.get("komm_k", 0) + 1
-            st.session_state.flash = f"{n} Trommelausgänge aus Kommissionierliste gebucht."; st.rerun()
-        st.success(f"{n} gebucht.")
-        for x in fails: st.error(x)
-
 def page_eingang(u):
     st.header("Trommeleingang")
     if u.rolle not in PERM["eingang"]: st.warning("Keine Berechtigung."); return
@@ -1764,13 +1623,13 @@ def main():
     design_css()
     u = current_user()
     if not u: login_page(); return
-    pages = {"Trommelausgang": page_ausgang, "Kommliste einlesen": page_kommliste, "Trommeleingang": page_eingang,
+    pages = {"Trommelausgang": page_ausgang, "Trommeleingang": page_eingang,
              "Offene Trommeln": page_offen, "Kundenansicht": page_kundenansicht, "Mahnliste": page_mahnliste,
              "Verrechnung": page_verrechnung, "Gutschrift erstellen": page_gutschrift, "Statistik": page_statistik,
              "Kunden": page_kunden, "CSV-Import": page_import, "Historie": page_historie}
     if u.rolle in PERM["korrektur"]: pages["Korrektur / Storno"] = page_korrektur
     if u.rolle == "Vertrieb":
-        for x in ("Trommelausgang", "Kommliste einlesen", "Trommeleingang", "CSV-Import"): pages.pop(x)
+        for x in ("Trommelausgang", "Trommeleingang", "CSV-Import"): pages.pop(x)
     if u.rolle == "Admin":
         pages["Änderungsprotokoll"] = page_protokoll; pages["Benutzerverwaltung"] = page_benutzer
         pages["Dokumenten-Management"] = page_dokumente
